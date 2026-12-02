@@ -17,6 +17,11 @@ gutter_macro/
     eia.py             Henry Hub futures curve     (EIA_API_KEY)
     pjm.py             Western Hub day-ahead LMP   (PJM_API_KEY)
     ercot.py           North Hub day-ahead SPP     (three ERCOT credentials)
+    computable.py      H100 rental index           (no key)
+    getdeploying.py    H100 by billing type, weekly (no key)
+    openrouter.py      LLM token prices            (no key)
+    epoch.py           math & coding benchmarks    (no key)
+  history.py           the recorded history for sources that keep none
   site.py              assemble the publishable static site
 web/                   index.html, chart.js, app.js — no CDN, no build step
 app/main.py            optional local dev server (the deployment needs no backend)
@@ -81,7 +86,7 @@ affected panels say so on the page rather than failing the run. Only the assembl
 `data.json` is published — the keys stay in the Actions environment.
 
 Two gates stand between a bad fetch and a published page: the test suite must pass,
-and the build must yield at least 10 of the 19 series. `refresh.py` alone exits
+and the build must yield at least 10 of the 29 series and benchmarks. `refresh.py` alone exits
 non-zero only when *everything* failed, which would let a gutted dashboard publish
 quietly.
 
@@ -167,6 +172,69 @@ API. `sources/fred.py` raises an error that says so by name.
 BEA via FRED: nominal, real (chained 2017$), and the price index. Real exceeds
 nominal because the deflator is below 100 — more software is being bought than
 the dollar figure suggests.
+
+### GPU rental and token prices
+Neither upstream keeps a long history, so **the dashboard records its own.** Each
+build appends to CSVs in `history/`, which in production is a checkout of the
+`data` branch; the workflow commits it back after the publish gate passes (hence
+`contents: write`). Locally, `history/` is gitignored, and `MACRO_HISTORY_DIR`
+points it elsewhere. Every write is idempotent per day, so a push to main after
+the scheduled run changes nothing.
+
+**H100 rental** is the Computable GPU Index: a blended H100 SXM rate across the
+providers it samples, every 15 minutes, averaged here per UTC day (today's
+part-day is left out). Its history starts **2026-09-01**; the first build pulls all
+of it (~18 requests), later builds only the last few days. The methodology changed
+from calc_v8 to v10 to v16 by 2026-09-15; the methodology for each day is kept in the CSV.
+Licence is **CC BY-NC 4.0** with attribution, which the page carries. Whether a
+public Gutter page counts as non-commercial use is a call to make deliberately;
+Ornn's OCPI-H100 is the alternative if not. The two indices do not agree on level
+(Computable ~$3.88 vs Ornn ~$3.19 in late Nov 2026), so do not splice them.
+
+**H100 by billing type** comes from GetDeploying's open dataset (**CC BY 4.0**, so
+commercial use is fine with attribution): weekly, on-demand and 12-month reserved,
+each the median of per-provider medians so every provider counts once. The free
+file is a trailing 53 weeks (from 2025-12-01 at the time of writing) and is recorded
+like the rest. Weeks before 2026-07-30 are a single Monday capture, so the early
+part of the line is lumpier. Spot and the other terms have 1-12 providers a week
+and are not charted. Do not splice this with Computable: they measure different
+things, which is why they are separate lines on one axis.
+
+**Token prices** come from OpenRouter's public model list, which has **no history
+and no index**. Each build records the median input and output price, and the 90th
+percentile output price, across every priced model (free tiers and dynamic routers
+excluded). That is a listing-weighted mix, so a move can be new models arriving
+rather than a price cut. Each model's price changes are logged to
+`openrouter_price_log.csv`, which allows per-model charts later.
+
+The long view is the **listing-date chart**: today's price of every model, placed
+at the date OpenRouter listed it, with a quarterly median. It uses a linear axis,
+which reads as dollars but lets a few $100+ models set the scale. Two
+caveats are printed under it: listing date is not launch date, and a model cut
+since listing shows its new price, which flattens the decline.
+
+Both panels are **level only** — under a year of history makes year-over-year
+impossible and an index base arbitrary.
+
+### Math and coding benchmarks
+From Epoch AI's benchmarking hub (one zip, **CC BY 4.0**, full history, so nothing
+is recorded). Each chart is two step lines, **record to date**: the best closed
+model and the best open-weights model, by release date, a step only when a model
+beats every earlier one in its group. Closed means API, hosted or limited access;
+"Unreleased" models and runs with no accessibility label are excluded. The
+subtitle gives the gap in points and how many months earlier a closed model first
+reached today's open record.
+
+| Benchmark | Domain | Note |
+|---|---|---|
+| FrontierMath tiers 1-3 (v2) | math | Epoch's ceiling is 95%; the closed record reached it in Nov 2026 |
+| OTIS Mock AIME 2024-25 | math | Saturated: both groups at 100% |
+| SWE-bench Verified | coding | Epoch stopped running it in June 2026; the gap is stated as of then |
+| MirrorCode | coding | Few open-weights runs, so few open steps |
+
+Open-weights lines start at the first open model *Epoch ran*, which on FrontierMath
+is February 2026 — not when open models first existed. The charts ignore the range
+control: a record line cut at the window start loses the level it entered at.
 
 ## Time ranges
 

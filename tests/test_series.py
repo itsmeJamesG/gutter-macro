@@ -11,6 +11,7 @@ import pytest
 
 from gutter_macro.series import (
     ALL_SERIES,
+    COMPUTE_TOKENS,
     GAS_CURVE_CONTRACTS,
     REGISTRY,
     Freq,
@@ -110,8 +111,8 @@ def test_gas_curve_has_four_ordered_contracts():
     assert all(s.source is Source.EIA for s in GAS_CURVE_CONTRACTS)
 
 
-def test_all_series_is_registry_plus_curve():
-    assert len(ALL_SERIES) == len(REGISTRY) + len(GAS_CURVE_CONTRACTS)
+def test_all_series_is_registry_plus_compute_plus_curve():
+    assert len(ALL_SERIES) == len(REGISTRY) + len(COMPUTE_TOKENS) + len(GAS_CURVE_CONTRACTS)
 
 
 def test_keyed_sources_are_flagged_in_notes():
@@ -126,3 +127,30 @@ def test_frequencies_are_plausible_for_their_source():
     for spec in by_source(Source.BLS):
         assert spec.freq is Freq.MONTHLY, f"{spec.key}: BLS publishes monthly"
     assert by_key("pjm_bra_clearing_price").freq is Freq.ANNUAL
+
+
+def test_recorded_series_say_when_their_history_starts():
+    """These have short history by construction. The note is the only place a
+    reader learns why the line begins in late 2026."""
+    assert "2026-09-01" in by_key("h100_rental").note
+    for spec in by_source(Source.OPENROUTER):
+        assert "first run" in spec.note, spec.key
+
+
+def test_h100_notes_carry_their_licence_attribution():
+    """Both licences require attribution wherever the data is shown."""
+    note = by_key("h100_rental").note
+    assert "Computable GPU Index by Computable" in note
+    assert "CC BY-NC 4.0" in note
+    for spec in by_source(Source.GETDEPLOYING):
+        assert "GetDeploying, GPU rental price history" in spec.note
+        assert "CC BY 4.0" in spec.note
+
+
+def test_compute_panel_fits_the_categorical_palette():
+    """The palette has three validated hues and is never cycled."""
+    assert len(by_panel(Panel.COMPUTE)) <= 3
+
+
+def test_token_series_share_units_so_they_can_share_an_axis():
+    assert {s.units for s in by_panel(Panel.TOKENS)} == {"$/M tokens"}

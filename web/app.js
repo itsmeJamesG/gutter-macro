@@ -7,7 +7,7 @@
  * Mixed-unit panels are indexed to 100 at the window start, which is a real
  * comparison on a single axis. See `canShowLevel`.
  */
-import { lineChart, barChart, curveChart, seriesColors, PALETTE, isDark, fmtNum } from "./chart.js";
+import { lineChart, barChart, curveChart, seriesColors, PALETTE, isDark, fmtNum, escapeHTML } from "./chart.js";
 
 const VIEWS = {
   indexed: { label: "Indexed", hint: "=100 at window start", unitHint: "" },
@@ -114,6 +114,24 @@ function renderStats() {
   const host = document.getElementById("stats");
   const tiles = [];
 
+  // Recorded series are too short for a year-over-year figure, so each tile
+  // compares against the longest lookback its series actually covers.
+  const recorded = [
+    ["h100_on_demand", "H100 on-demand, $/GPU-hr", (v) => `$${v.toFixed(2)}`, 364, "52 weeks ago"],
+    ["token_median_output", "Median token price, $/M output", (v) => `$${fmtNum(v)}`, 30, "30 days ago"],
+  ];
+  for (const [key, label, fmt, days, since] of recorded) {
+    const s = findSeries(key);
+    if (!s || !s.latest) continue;
+    const chg = changeSince(s.points, days);
+    tiles.push(statTile({
+      label,
+      value: fmt(s.latest[1]),
+      sub: chg === null ? `since ${s.earliest}` : `${pct(chg)} vs ${since}`,
+      tone: tone(chg),
+    }));
+  }
+
   const cap = PAYLOAD.capacity;
   if (cap && cap.auctions.length) {
     const last = cap.auctions[cap.auctions.length - 1];
@@ -143,6 +161,20 @@ function renderStats() {
     }));
   }
   host.innerHTML = tiles.join("");
+}
+
+/** Percent change from the observation at or before `days` back. Null when the
+ *  series does not reach that far — a change against its first day would be a
+ *  change over some other, unstated period. */
+function changeSince(points, days) {
+  if (points.length < 2) return null;
+  const [lastD, lastV] = points[points.length - 1];
+  const target = Date.parse(lastD + "T00:00:00Z") - days * 864e5;
+  let ref = null;
+  for (const [d, v] of points) {
+    if (Date.parse(d + "T00:00:00Z") <= target) ref = v; else break;
+  }
+  return ref ? (lastV / ref - 1) * 100 : null;
 }
 
 function legendHTML(series) {
@@ -216,7 +248,7 @@ function curveSnapshots(panel) {
 // starting late. Without it, quarterly BEA data is flagged as "short" at every
 // range simply because it publishes a quarter behind: its window span is always
 // a few months less than the window itself, which is lag, not missing history.
-const PERIOD_YEARS = { daily: 0.02, monthly: 0.1, quarterly: 0.35, annual: 1.1 };
+const PERIOD_YEARS = { daily: 0.02, weekly: 0.04, monthly: 0.1, quarterly: 0.35, annual: 1.1 };
 
 /** True when a series genuinely begins after the selected window opens — i.e. it
  *  has less history than the window, as opposed to merely reporting late. */
@@ -237,7 +269,8 @@ function preparePanel(panel) {
   // so a lone series shows its level.
   const lone = panel.series.length === 1 && levelOk;
   let mode = view;
-  if (view === "level" && !levelOk) mode = "indexed";
+  if (panel.level_only && levelOk) mode = "level";
+  else if (view === "level" && !levelOk) mode = "indexed";
   else if (view === "indexed" && lone) mode = "level";
   const colors = seriesColors(panel.series.length);
   const prepared = panel.series
@@ -247,7 +280,9 @@ function preparePanel(panel) {
       points: prepare(s.points, mode, range, PAYLOAD.latest_date),
     }))
     .filter((s) => s.points.length);
-  const short = panel.series.filter((s) => startsInsideWindow(s));
+  // A level-only panel already says its history is short, with the date; listing
+  // each of its series again would say the same thing three times.
+  const short = panel.level_only ? [] : panel.series.filter((s) => startsInsideWindow(s));
   return { mode, levelOk, prepared, short };
 }
 
@@ -260,7 +295,7 @@ function renderPanel(panel) {
   const card = document.createElement("section");
   card.className = "card";
   const substituted = view === "level" && !levelOk;
-  const loneLevel = view === "indexed" && mode === "level";
+  const loneLevel = !panel.level_only && view === "indexed" && mode === "level";
   card.innerHTML = `
     <header class="card-head">
       <h2>${panel.title}</h2>
@@ -270,6 +305,9 @@ function renderPanel(panel) {
     <div class="chart-wrap"></div>
     ${substituted ? `<p class="substitution">Series here use different index bases, so
       levels are not comparable — showing indexed instead.</p>` : ""}
+    ${panel.level_only ? `<p class="substitution">History starts
+      ${panel.series.map((s) => s.earliest).sort()[0]} — too short for year-over-year,
+      so this panel always shows levels.</p>` : ""}
     ${loneLevel ? `<p class="substitution">A single series has nothing to be indexed
       against — showing its level in ${panel.series[0].units}.</p>` : ""}
     ${short.length ? `<p class="substitution">Less history than the ${range}-year window:
@@ -287,11 +325,11 @@ function renderPanel(panel) {
   `;
   document.getElementById("panels").appendChild(card);
 
-  lineChart(card.querySelector(".chart-wrap"), prepared, {
+  defer(() => lineChart(card.querySelector(".chart-wrap"), prepared, {
     unitHint: VIEWS[mode].unitHint,
     zeroLine: mode === "yoy",
     ariaLabel: `${panel.title}: ${prepared.map((s) => s.label).join(", ")}`,
-  });
+  }));
 
   const curve = panel.key === "gas" ? curveSnapshots(panel) : null;
   if (curve) {
@@ -305,22 +343,45 @@ function renderPanel(panel) {
          .join("")}</div>
        <div class="curve-wrap"></div>`;
     card.querySelector(".chart-wrap").after(block);
-    curveChart(block.querySelector(".curve-wrap"), curve.xLabels, curve.snapshots, {
+    defer(() => curveChart(block.querySelector(".curve-wrap"), curve.xLabels, curve.snapshots, {
       unitHint: "",
       ariaLabel: "Henry Hub forward curve by contract month",
-    });
+    }));
   }
 
-  card._render = () => renderPanelChart(card, panel);
+  if (panel.key === "tokens") renderCohort(card);
   return card;
 }
 
-function renderPanelChart(card, panel) {
-  const { mode, prepared } = preparePanel(panel);
-  lineChart(card.querySelector(".chart-wrap"), prepared, {
-    unitHint: VIEWS[mode].unitHint,
-    zeroLine: mode === "yoy",
-  });
+/* The quarterly median of today's prices, by the quarter each model was listed.
+ * The one long view of token prices available without paid data; its caveats are
+ * printed under it, not tucked into the notes. */
+function renderCohort(card) {
+  const c = PAYLOAD.token_cohort;
+  if (!c || !c.quarterly_medians.length) return;
+  const anchor = Date.parse(PAYLOAD.latest_date + "T00:00:00Z");
+  const cutoff = anchor - range * 365.25 * 864e5;
+  const shown = c.quarterly_medians.filter(([d]) => Date.parse(d + "T00:00:00Z") >= cutoff);
+  const models = shown.reduce((n, [, , k]) => n + k, 0);
+
+  const block = document.createElement("div");
+  block.className = "curve-block";
+  block.innerHTML =
+    `<h3 class="sub-head">${c.label}</h3>
+     <p class="blurb">Quarterly median, ${c.units}. ${models} models listed in the
+       last ${range === 1 ? "year" : `${range} years`}.</p>
+     <div class="curve-wrap"></div>
+     <p class="substitution">${c.note}</p>`;
+  card.querySelector("details.notes").before(block);
+  defer(() => lineChart(block.querySelector(".curve-wrap"), [{
+    key: "cohort_median",
+    label: "Median output price",
+    color: seriesColors(1)[0],
+    freq: "quarterly",
+    points: shown.map(([d, v]) => [d, v]),
+  }], {
+    ariaLabel: "Quarterly median output price per million tokens, by the quarter OpenRouter listed each model",
+  }));
 }
 
 function renderEmptyPanel(panel) {
@@ -378,22 +439,117 @@ function renderCapacity(panel) {
     emphasis: a.delivery_year >= 2025,
     tip: `${a.product} product${a.comparable_to_prior ? "" : " — definition changed, not comparable to the prior year"}`,
   }));
-  barChart(card.querySelector(".chart-wrap"), bars, {
+  defer(() => barChart(card.querySelector(".chart-wrap"), bars, {
     unitHint: "",
     seriesLabel: "Clearing price ($/MW-day)",
     labelEvery: bars.length > 14 ? 3 : bars.length > 8 ? 2 : 1,
     ariaLabel: "PJM base residual auction clearing price by delivery year",
-  });
-  card._render = () => renderCapacity(panel);
+  }));
   return card;
+}
+
+/* ------------------------------------------------------------- benchmarks */
+
+const BENCH_CARDS = [
+  ["math", "Math benchmarks", "Best closed model against best open-weights model, record to date."],
+  ["coding", "Coding benchmarks", "Best closed model against best open-weights model, record to date."],
+];
+
+/** One sentence on where open weights stand: points behind, and how long ago a
+ *  closed model first reached the open record. */
+function gapLine(b) {
+  if (b.gap_points === null) return "";
+  // A benchmark Epoch stopped running states its gap as of then, not as current.
+  const stale = Date.parse(PAYLOAD.latest_date) - Date.parse(b.latest_release) > 90 * 864e5;
+  const asOf = stale ? ` As of ${new Date(b.latest_release + "T00:00:00Z")
+    .toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" })}, when Epoch stopped running it.` : "";
+  return gapSentence(b) + asOf;
+}
+
+function gapSentence(b) {
+  if (b.gap_points <= 0) {
+    return b.open_lag_months
+      ? `Open weights have matched the closed record, ${b.open_lag_months.toFixed(0)} months later.`
+      : "Open weights hold the record.";
+  }
+  const lag = b.open_lag_months === null ? "" :
+    ` A closed model first scored that ${b.open_lag_months.toFixed(1)} months earlier.`;
+  return `Open weights trail by ${b.gap_points.toFixed(1)} points.${lag}`;
+}
+
+/* Benchmarks carry their whole history whatever the range control says: a record
+ * line cut at the window start would lose the level it entered the window at. */
+function renderBenchmarkCard(domain, title, blurb) {
+  const blocks = (PAYLOAD.benchmarks || []).filter((b) => b.domain === domain);
+  if (!blocks.length) return;
+  const [closedColor, openColor] = seriesColors(2);
+  const card = document.createElement("section");
+  card.className = "card";
+  card.innerHTML = `
+    <header class="card-head"><h2>${title}</h2><p class="blurb">${blurb}</p></header>
+    <div class="legend">
+      <span class="legend-item"><span class="legend-swatch" style="background:${closedColor}"></span>Closed</span>
+      <span class="legend-item"><span class="legend-swatch" style="background:${openColor}"></span>Open weights</span>
+    </div>
+    ${blocks.map((b, i) => `
+      <div class="${i ? "curve-block" : "bench-block"}" data-bench="${b.key}">
+        <h3 class="sub-head">${escapeHTML(b.label)}</h3>
+        <p class="blurb">${escapeHTML(gapLine(b))}</p>
+        <div class="curve-wrap"></div>
+      </div>`).join("")}
+    <p class="substitution">Full history at every range. An open-weights line starts at
+      the first open model Epoch ran on that benchmark, not the first that existed.
+      Hover a line for the model holding the record.</p>
+    <details class="notes"><summary>Notes &amp; sources</summary><ul>
+      ${blocks.map((b) => `<li><strong>${escapeHTML(b.label)}</strong> — ${escapeHTML(b.note)}
+        ${b.closed.models} closed and ${b.open.models} open-weights models run; latest
+        release ${b.latest_release}. Record holders: ${escapeHTML(b.closed.leader ?? "—")}
+        (closed, ${b.closed.best ?? "—"}%), ${escapeHTML(b.open.leader ?? "—")}
+        (open, ${b.open.best ?? "—"}%).</li>`).join("")}
+      <li>Data: Epoch AI, Capabilities &amp; benchmarking, epoch.ai/benchmarks,
+        <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. Closed means
+        API, hosted or limited access; unreleased models and unlabelled runs are left
+        out. Each line steps up only when a model beats every earlier one in its group,
+        plotted at its release date.</li>
+    </ul></details>`;
+  document.getElementById("panels").appendChild(card);
+
+  for (const b of blocks) {
+    const wrap = card.querySelector(`[data-bench="${b.key}"] .curve-wrap`);
+    const series = [
+      { key: "closed", label: "Closed", color: closedColor, freq: "daily", points: b.closed.points },
+      { key: "open", label: "Open weights", color: openColor, freq: "daily", points: b.open.points },
+    ].filter((s) => s.points.length);
+    defer(() => lineChart(wrap, series, {
+      height: 200,
+      yDomain: [0, 100],
+      valueLabel: "%",
+      ariaLabel: `${b.label}: best closed and open-weights scores over time`,
+    }));
+  }
 }
 
 /* ------------------------------------------------------------------- boot */
 
+/* Charts size their SVG to their container's width at the moment they are drawn.
+ * Drawn card by card, the first card is briefly alone in the grid and full width,
+ * so its chart is drawn twice too wide and then squeezed into half a row. Every
+ * card is laid out first, and the charts are drawn once the grid is final. */
+let pendingDraws = [];
+function defer(draw) { pendingDraws.push(draw); }
+
 function renderAll() {
   document.getElementById("panels").innerHTML = "";
+  pendingDraws = [];
   renderStats();
-  PAYLOAD.panels.forEach(renderPanel);
+  PAYLOAD.panels.forEach((panel) => {
+    renderPanel(panel);
+    // The capability benchmarks sit beside the prices of compute and tokens.
+    if (panel.key === "tokens") BENCH_CARDS.forEach((c) => renderBenchmarkCard(...c));
+  });
+  const draws = pendingDraws;
+  pendingDraws = [];
+  draws.forEach((draw) => draw());
 }
 
 function setRange(next) {
