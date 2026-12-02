@@ -12,7 +12,9 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # write: the build commits its recorded H100 and token-price history back to the
+  # `data` branch. It never writes to main.
+  contents: write
   pages: write
   id-token: write
 
@@ -40,6 +42,17 @@ jobs:
       - name: Run tests
         # A green suite is the gate: never publish a build whose parsers are broken.
         run: uv run pytest -q
+
+      - name: Check out recorded history
+        # H100 rental and token prices have no long upstream history, so the build
+        # keeps its own on the `data` branch (see gutter_macro/history.py). The
+        # first run creates the branch empty.
+        run: |
+          if git fetch --depth=1 origin data:data; then
+            git worktree add history data
+          else
+            git worktree add --orphan -b data history
+          fi
 
       - name: Build the site
         env:
@@ -72,6 +85,22 @@ jobs:
           if errored:
               print("::warning::Some series errored; publishing the rest.")
           EOF
+
+      - name: Save recorded history
+        # After the gate, so a gutted build never commits. Only from main: a manual
+        # run on another branch must not write the shared record.
+        if: github.ref == 'refs/heads/main'
+        working-directory: history
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            echo "History unchanged."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898283+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Record H100 and token prices, $(date -u +%F)"
+          git push origin data
 
       - uses: actions/upload-pages-artifact@v3
         with:

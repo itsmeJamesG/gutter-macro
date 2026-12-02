@@ -21,16 +21,24 @@ class Source(str, Enum):
     PJM = "pjm"          # Data Miner 2 — needs a free pjm.com subscription key.
     ERCOT = "ercot"      # ERCOT public API — needs a free subscription key.
     PJM_RPM = "pjm_rpm"  # Capacity auction (BRA) results. Scraped, ~annual.
+    COMPUTABLE = "computable"  # Computable GPU Index — H100 rental. No key.
+    OPENROUTER = "openrouter"  # OpenRouter model list — token prices. No key.
+    GETDEPLOYING = "getdeploying"  # GetDeploying open dataset — H100 by billing type. No key.
 
 
 class Freq(str, Enum):
     DAILY = "daily"
+    WEEKLY = "weekly"
     MONTHLY = "monthly"
     QUARTERLY = "quarterly"
     ANNUAL = "annual"     # really "per auction" for RPM
 
 
 class Panel(str, Enum):
+    # Declaration order is page order. Compute and tokens lead: they are the prices
+    # of AI itself; everything below is where AI shows up in the wider economy.
+    COMPUTE = "compute"       # what an hour of an H100 rents for
+    TOKENS = "tokens"         # what the output of that hour sells for
     POWER = "power"           # wholesale electricity — the AI demand shock
     CAPACITY = "capacity"     # PJM capacity auctions — the scarcity signal
     GAS = "gas"               # Henry Hub level + curve shape — the marginal fuel
@@ -201,6 +209,81 @@ REGISTRY: list[SeriesSpec] = [
     ),
 ]
 
+# Compute and tokens. Neither upstream serves long history, so both are recorded
+# daily into gutter_macro.history and charted from that record. Their history is
+# short by construction — see the notes for when each began.
+_TOKEN_NOTE_TAIL = (
+    " Across every priced model OpenRouter lists, so the mix changes as models are "
+    "added and delisted: a move can be composition, not a price cut. Free tiers and "
+    "routers with no fixed price are excluded. OpenRouter publishes no history; this "
+    "series is recorded daily by the dashboard and starts on its first run."
+)
+
+COMPUTE_TOKENS: list[SeriesSpec] = [
+    SeriesSpec(
+        key="h100_rental",
+        label="H100 SXM rental — Computable GPU Index",
+        source=Source.COMPUTABLE, source_id="H100",
+        panel=Panel.COMPUTE, freq=Freq.DAILY, units="$/GPU-hour",
+        verified="2026-11-30T11:45Z=4.0236",
+        note="A blended rate across the cloud providers the index samples (17, with 12 "
+             "passing its filters, at last check), published every 15 minutes and "
+             "averaged here to one value per UTC day; the current part-day is left "
+             "out. Upstream history begins 2026-09-01. The index methodology changed "
+             "twice in that time (calc_v8 to v10 to v16), so a step near a change "
+             "may be the method, not the market. Computable GPU Index by Computable, "
+             "CC BY-NC 4.0.",
+    ),
+    SeriesSpec(
+        key="h100_on_demand",
+        label="H100 on-demand — GetDeploying",
+        source=Source.GETDEPLOYING, source_id="ON_DEMAND",
+        panel=Panel.COMPUTE, freq=Freq.WEEKLY, units="$/GPU-hour",
+        verified="2026-11-30=3.97",
+        note="Weekly median of each cloud provider's own median on-demand H100 price, "
+             "so every provider counts once (34-47 providers a week). Weeks before "
+             "2026-07-30 are a single Monday capture; later weeks are the median of "
+             "daily captures, and the latest week can still change. The free file is "
+             "a trailing 53 weeks, from 2025-12-01; the dashboard records each week "
+             "so the history keeps growing. GetDeploying, GPU rental price history, "
+             "CC BY 4.0.",
+    ),
+    SeriesSpec(
+        key="h100_reserved_12m",
+        label="H100 12-month reserved — GetDeploying",
+        source=Source.GETDEPLOYING, source_id="RESERVATION_12",
+        panel=Panel.COMPUTE, freq=Freq.WEEKLY, units="$/GPU-hour",
+        verified="2026-11-30=3.21",
+        note="As on-demand, for one-year reserved capacity. Thinner: 7-15 providers a "
+             "week, so expect more noise. A term price rising alongside on-demand says "
+             "the tightness is expected to last, not just a spot squeeze. Spot and "
+             "other terms are left out: 1-12 providers a week is too few to read as a "
+             "market price. GetDeploying, GPU rental price history, CC BY 4.0.",
+    ),
+    SeriesSpec(
+        key="token_median_output",
+        label="Median output price",
+        source=Source.OPENROUTER, source_id="median_output",
+        panel=Panel.TOKENS, freq=Freq.DAILY, units="$/M tokens",
+        note="Median listed price per million output tokens." + _TOKEN_NOTE_TAIL,
+    ),
+    SeriesSpec(
+        key="token_p90_output",
+        label="90th-percentile output price",
+        source=Source.OPENROUTER, source_id="p90_output",
+        panel=Panel.TOKENS, freq=Freq.DAILY, units="$/M tokens",
+        note="The price 90% of models sit under — a stand-in for the frontier tier "
+             "without hand-picking which models count as frontier." + _TOKEN_NOTE_TAIL,
+    ),
+    SeriesSpec(
+        key="token_median_input",
+        label="Median input price",
+        source=Source.OPENROUTER, source_id="median_input",
+        panel=Panel.TOKENS, freq=Freq.DAILY, units="$/M tokens",
+        note="Median listed price per million input (prompt) tokens." + _TOKEN_NOTE_TAIL,
+    ),
+]
+
 # The Henry Hub forward curve: EIA publishes NYMEX settlements for the first four
 # contracts. Four points is enough to show contango/backwardation; a full 24-month
 # strip needs a paid CME/ICE feed. Registered separately because they render as one
@@ -216,7 +299,7 @@ GAS_CURVE_CONTRACTS: list[SeriesSpec] = [
     for n in (1, 2, 3, 4)
 ]
 
-ALL_SERIES: list[SeriesSpec] = [*REGISTRY, *GAS_CURVE_CONTRACTS]
+ALL_SERIES: list[SeriesSpec] = [*REGISTRY, *COMPUTE_TOKENS, *GAS_CURVE_CONTRACTS]
 
 
 def by_key(key: str) -> SeriesSpec:

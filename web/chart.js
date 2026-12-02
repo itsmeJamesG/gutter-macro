@@ -39,6 +39,12 @@ export function seriesColors(n, kind = "categorical") {
   return Array.from({ length: n }, (_, i) => ramp[i % ramp.length]);
 }
 
+/** Values from the data file are text, never markup. */
+export function escapeHTML(s) {
+  return String(s).replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
 function el(name, attrs = {}) {
   const node = document.createElementNS(NS, name);
   for (const [k, v] of Object.entries(attrs)) {
@@ -106,10 +112,20 @@ function fmtDate(ms, freq) {
   return d.toLocaleDateString("en-US", opts);
 }
 
+/** Month-and-year ticks repeat ("Sep 26, Sep 26") across a span of a few months,
+ *  so spans under ~14 months label the day instead. */
+function xAxisFormat(spanMs) {
+  return spanMs < 425 * 864e5
+    ? { month: "short", day: "numeric", timeZone: "UTC" }
+    : { year: "2-digit", month: "short", timeZone: "UTC" };
+}
+
 /* -------------------------------------------------------------- line chart */
 
 /** Multi-series time-series line chart with a shared crosshair.
- *  series: [{ key, label, color, freq, points: [[isoDate, value], ...] }]
+ *  series: [{ key, label, color, freq, points: [[isoDate, value, note?], ...] }]
+ *  A point's optional third element is shown beside its value in the tooltip.
+ *  opts.yDomain fixes the y-axis, e.g. [0, 100] for a score out of 100.
  */
 export function lineChart(container, series, opts = {}) {
   const {
@@ -136,7 +152,7 @@ export function lineChart(container, series, opts = {}) {
     .map((s) => ({
       ...s,
       data: (s.points || [])
-        .map(([d, v]) => [Date.parse(d + "T00:00:00Z"), v])
+        .map(([d, v, note]) => [Date.parse(d + "T00:00:00Z"), v, note])
         .filter(([t, v]) => isFinite(t) && v !== null && isFinite(v)),
     }))
     .filter((s) => s.data.length > 0);
@@ -150,8 +166,8 @@ export function lineChart(container, series, opts = {}) {
   const ys = prepared.flatMap((s) => s.data.map((d) => d[1]));
   const x0 = Math.min(...xs);
   const x1 = Math.max(...xs);
-  let y0 = Math.min(...ys);
-  let y1 = Math.max(...ys);
+  let y0 = opts.yDomain ? opts.yDomain[0] : Math.min(...ys);
+  let y1 = opts.yDomain ? opts.yDomain[1] : Math.max(...ys);
   if (zeroLine) {
     y0 = Math.min(y0, 0);
     y1 = Math.max(y1, 0);
@@ -161,7 +177,7 @@ export function lineChart(container, series, opts = {}) {
   y1 = Math.max(y1, ticks[ticks.length - 1]);
   const fmtTick = tickFormatter(ticks, unitHint);
 
-  const sx = (t) => (x1 === x0 ? 0 : ((t - x0) / (x1 - x0)) * iw);
+  const sx = (t) => (x1 === x0 ? iw / 2 : ((t - x0) / (x1 - x0)) * iw);
   const sy = (v) => (y1 === y0 ? ih / 2 : ih - ((v - y0) / (y1 - y0)) * ih);
 
   const svg = el("svg", {
@@ -188,20 +204,19 @@ export function lineChart(container, series, opts = {}) {
   }
 
   // --- x axis ---
-  const xTickCount = isNarrow ? 3 : 5;
+  // One label when every point shares a date: five ticks spread across a zero-width
+  // range all land on the same spot and print on top of each other.
+  const xTickCount = x1 === x0 ? 1 : isNarrow ? 3 : 5;
+  const xFmt = xAxisFormat(x1 - x0);
   for (let i = 0; i < xTickCount; i++) {
-    const t = x0 + ((x1 - x0) * i) / (xTickCount - 1);
+    const t = xTickCount === 1 ? x0 : x0 + ((x1 - x0) * i) / (xTickCount - 1);
     const label = el("text", {
       x: sx(t),
       y: ih + 18,
       class: "axis-label",
-      "text-anchor": i === 0 ? "start" : i === xTickCount - 1 ? "end" : "middle",
+      "text-anchor": xTickCount === 1 ? "middle" : i === 0 ? "start" : i === xTickCount - 1 ? "end" : "middle",
     });
-    label.textContent = new Date(t).toLocaleDateString("en-US", {
-      year: "2-digit",
-      month: "short",
-      timeZone: "UTC",
-    });
+    label.textContent = new Date(t).toLocaleDateString("en-US", xFmt);
     plot.appendChild(label);
   }
 
@@ -210,6 +225,12 @@ export function lineChart(container, series, opts = {}) {
     const d = s.data.map(([t, v], i) => `${i ? "L" : "M"}${sx(t).toFixed(2)},${sy(v).toFixed(2)}`).join("");
     plot.appendChild(el("path", { d, fill: "none", stroke: s.color, "stroke-width": 2,
       "stroke-linejoin": "round", "stroke-linecap": "round", class: "series-line" }));
+    // A one-point path draws nothing. A series recorded since yesterday still has
+    // a value worth showing, so it gets a marker instead of an empty plot.
+    if (s.data.length === 1) {
+      const [t, v] = s.data[0];
+      plot.appendChild(el("circle", { cx: sx(t), cy: sy(v), r: 4.5, fill: s.color, class: "hover-dot" }));
+    }
   });
 
   // --- selective direct labels: the endpoint only ---
@@ -268,11 +289,11 @@ export function lineChart(container, series, opts = {}) {
     crosshair.setAttribute("visibility", "visible");
 
     const rows = prepared.map((s, i) => {
-      const [pt, pv] = nearest(s, t);
+      const [pt, pv, note] = nearest(s, t);
       dots[i].setAttribute("cx", sx(pt));
       dots[i].setAttribute("cy", sy(pv));
       dots[i].setAttribute("visibility", "visible");
-      return { s, pt, pv };
+      return { s, pt, pv, note };
     });
 
     const when = fmtDate(rows[0].pt, prepared[0].freq);
@@ -283,7 +304,8 @@ export function lineChart(container, series, opts = {}) {
           (r) =>
             `<div class="tip-row"><span class="tip-swatch" style="background:${r.s.color}"></span>` +
             `<span class="tip-label">${r.s.label}</span>` +
-            `<span class="tip-value">${fmtNum(r.pv, unitHint)}${valueLabel}</span></div>`
+            `<span class="tip-value">${fmtNum(r.pv, unitHint)}${valueLabel}</span></div>` +
+            (r.note ? `<div class="tip-note">${escapeHTML(r.note)}</div>` : "")
         )
         .join("");
     tip.hidden = false;

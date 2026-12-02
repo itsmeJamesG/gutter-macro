@@ -16,3 +16,7 @@ __pycache__/
 # Node (screenshot harness only)
 node_modules/
 *.png
+
+# Recorded history (H100 rental, token prices). Lives on the `data` branch in
+# production; see gutter_macro/history.py.
+history/

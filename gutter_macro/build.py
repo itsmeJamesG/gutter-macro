@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from . import history as H
 from . import series as reg
 from .series import Freq, Panel, SeriesSpec, Source
 
@@ -45,6 +46,8 @@ PANEL_TITLES: dict[Panel, str] = {
     Panel.CPI_LABOR: "Labor-intensive services",
     Panel.CPI_SERVICES: "Digital & delivered services",
     Panel.SOFTWARE: "Software investment",
+    Panel.COMPUTE: "GPU rental",
+    Panel.TOKENS: "Token prices",
 }
 
 PANEL_BLURBS: dict[Panel, str] = {
@@ -55,7 +58,19 @@ PANEL_BLURBS: dict[Panel, str] = {
     Panel.CPI_LABOR: "Work AI competes for, and work it may replace.",
     Panel.CPI_SERVICES: "Where software prices are already falling.",
     Panel.SOFTWARE: "Spend rising while the price index falls.",
+    Panel.COMPUTE: "What an hour of an H100 rents for.",
+    Panel.TOKENS: "What a million tokens of model output lists at.",
 }
+
+# Panels whose history is too short for year-over-year or a meaningful index base.
+# They are always drawn as levels; the page says so rather than offering views that
+# would render empty.
+LEVEL_ONLY: frozenset[Panel] = frozenset({Panel.COMPUTE, Panel.TOKENS})
+
+# Listing-date cohorts with fewer models than this are left off the median line. At
+# 3, early 2024 (5 models) plotted a $10 median between quarters at $0.50 and $0.60:
+# a couple of pricey listings, not a price level. 10 starts the line at Q3 2024.
+COHORT_MIN_MODELS = 10
 
 # Credentials required per source; every name must be present to attempt a fetch.
 # ERCOT needs three: a subscription key plus a username/password for its one-hour
@@ -67,6 +82,9 @@ REQUIRED_KEYS: dict[Source, tuple[str, ...]] = {
     Source.EIA: ("EIA_API_KEY",),
     Source.PJM: ("PJM_API_KEY",),
     Source.ERCOT: ("ERCOT_API_KEY", "ERCOT_USERNAME", "ERCOT_PASSWORD"),
+    Source.COMPUTABLE: (),
+    Source.OPENROUTER: (),
+    Source.GETDEPLOYING: (),
 }
 
 
@@ -97,6 +115,8 @@ def assemble(
     history_years: int = MAX_HISTORY_YEARS,
     today: pd.Timestamp | None = None,
     default_range: int = DEFAULT_RANGE,
+    token_cohort: dict | None = None,
+    benchmarks: list[dict] | None = None,
 ) -> dict:
     """Build the dashboard payload from per-series long frames.
 
@@ -127,6 +147,7 @@ def assemble(
                 "title": PANEL_TITLES[panel],
                 "blurb": PANEL_BLURBS[panel],
                 "series": entries,
+                "level_only": panel in LEVEL_ONLY,
                 # The capacity spec renders from its own block, not from `frames`, so it
             # is never "missing" just because it has no time-series entry.
             "missing": [
@@ -148,6 +169,8 @@ def assemble(
         "start_date": cutoff.date().isoformat() if cutoff is not None else None,
         "panels": panels,
         "capacity": _capacity_block(capacity),
+        "token_cohort": token_cohort,
+        "benchmarks": benchmarks or [],
         "status": status,
     }
 
@@ -270,6 +293,99 @@ def _capacity_block(capacity: pd.DataFrame | None) -> dict | None:
     }
 
 
+def token_cohort(table: pd.DataFrame, min_models: int | None = None) -> dict | None:
+    """The median output price of each calendar quarter's listings: every model
+    OpenRouter lists today, at today's price, grouped by the quarter it was listed.
+
+    Only the medians are shipped. Per-model points were tried and dropped: a few
+    $100+ models set the axis and buried the trend the chart exists to show.
+
+    Pure. The caveats (listing date is not launch date; price is today's, not the
+    launch price) are carried in the block so the page cannot show the chart
+    without them.
+    """
+    min_models = COHORT_MIN_MODELS if min_models is None else min_models
+    if table is None or table.empty:
+        return None
+    t = table.dropna(subset=["created"])
+    t = t[t.output_usd_per_m > 0].sort_values(["created", "model_id"])
+    if t.empty:
+        return None
+
+    medians = []
+    for quarter, grp in t.groupby(t.created.dt.to_period("Q")):
+        if len(grp) < min_models:
+            continue
+        # Plotted at the quarter's midpoint: the cohort spans the whole quarter, and
+        # pinning it to the first day would draw the trend half a quarter early.
+        mid = quarter.start_time + (quarter.end_time - quarter.start_time) / 2
+        medians.append([mid.date().isoformat(), _round(grp.output_usd_per_m.median()), int(len(grp))])
+    if not medians:
+        return None
+
+    return {
+        "label": "Output price by listing date",
+        "units": "$/M tokens",
+        "quarterly_medians": medians,
+        "min_models": min_models,
+        "note": "Median output price of the models OpenRouter lists today, at today's "
+                "price, grouped by the quarter each was listed and plotted at the "
+                "quarter's midpoint. Listing date is not launch date, and a model cut "
+                "since listing shows its new price, which flattens the apparent "
+                f"decline. Quarters with fewer than {min_models} listings are left out.",
+    }
+
+
+def benchmark_blocks(files: dict[str, pd.DataFrame]) -> tuple[list[dict], dict[str, str]]:
+    """One block per charted benchmark: the closed and open-weights record lines,
+    who holds each record, the gap in points, and how many months open weights
+    trail. Pure. Returns (blocks, status) — a benchmark missing from the download
+    is reported, not fatal."""
+    from .sources import epoch
+
+    meta = files.get("model_metadata.csv")
+    blocks, status = [], {}
+    for b in epoch.BENCHMARKS:
+        skey = f"bench_{b.key}"
+        runs = files.get(b.file)
+        if runs is None or meta is None:
+            status[skey] = f"error: {b.file} not in Epoch's download"
+            continue
+        sc = epoch.scores(runs, meta)
+        if sc.empty:
+            status[skey] = "error: no labelled runs"
+            continue
+        end = sc.date.max()
+        groups = {}
+        for g in ("closed", "open"):
+            sub = sc[sc.group == g]
+            recs = epoch.records(sub)
+            groups[g] = {
+                "points": epoch.step_points(recs, end),
+                "leader": None if recs.empty else recs.name.iloc[-1],
+                "best": None if recs.empty else round(float(recs.score.iloc[-1]) * 100, 2),
+                "models": int(sub.model.nunique()),
+                "_recs": recs,
+            }
+        c, o = groups["closed"], groups["open"]
+        gap = round(c["best"] - o["best"], 2) if c["best"] is not None and o["best"] is not None else None
+        lag = epoch.lag_months(c.pop("_recs"), o.pop("_recs"))
+        blocks.append({
+            "key": b.key,
+            "label": b.label,
+            "domain": b.domain,
+            "note": b.note,
+            "ceiling": round(b.ceiling * 100, 2),
+            "latest_release": end.date().isoformat(),
+            "closed": c,
+            "open": o,
+            "gap_points": gap,
+            "open_lag_months": lag,
+        })
+        status[skey] = "ok"
+    return blocks, status
+
+
 def _round(value: float) -> float:
     return round(float(value), 4)
 
@@ -284,6 +400,8 @@ def build(
     cache_dir: Path | None = None,
     out_path: Path | None = None,
     env: dict[str, str] | None = None,
+    history_dir: Path | None = None,
+    today: pd.Timestamp | None = None,
 ) -> BuildResult:
     """Fetch everything available, cache it, and return the payload."""
     from .sources import bls, fred, pjm_rpm
@@ -342,9 +460,29 @@ def build(
         frames.update(frames_from)
         status.update(notes)
 
+    # --- recorded sources: H100 rental, token prices -----------------------
+    hist = history_dir or H.HISTORY_DIR
+    today = pd.Timestamp(today or datetime.now(timezone.utc).date()).normalize()
+    _record_h100(frames, status, hist, today)
+    _record_h100_weekly(frames, status, hist)
+    cohort = _record_tokens(frames, status, hist, today)
+
+    # --- benchmarks: Epoch keeps the full history, so nothing is recorded --
+    from .sources import epoch
+
+    benchmarks: list[dict] = []
+    try:
+        benchmarks, bench_status = benchmark_blocks(epoch.fetch())
+        status.update(bench_status)
+    except Exception as exc:
+        for b in epoch.BENCHMARKS:
+            status[f"bench_{b.key}"] = f"error: {exc}"
+
     _write_cache(frames, capacity, cache)
 
-    payload = assemble(frames, capacity=capacity, status=status, history_years=history_years)
+    payload = assemble(frames, capacity=capacity, status=status,
+                       history_years=history_years, token_cohort=cohort,
+                       benchmarks=benchmarks)
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(payload, indent=2))
@@ -394,6 +532,98 @@ def _fetch_keyed(
         for spec in specs:
             status.setdefault(spec.key, f"error: {exc}")
     return frames, status
+
+
+def _record_h100(
+    frames: dict[str, pd.DataFrame], status: dict[str, str], hist: Path, today: pd.Timestamp
+) -> None:
+    """Fetch the H100 index, fold it into the recorded history, chart the record.
+
+    If the fetch fails the recorded history is still charted, and the status says
+    the fetch failed — a stale line with an honest note beats an empty card.
+    """
+    from .sources import computable
+
+    stored = H.read(hist, H.H100_FILE)
+    try:
+        # With history on disk, only the last few days need fetching. Two days of
+        # overlap re-covers yesterday in full, whatever time the last run happened.
+        since = stored.date.max() - pd.Timedelta(days=2) if not stored.empty else None
+        raw = computable.fetch_raw(since=since)
+        fresh = computable.daily(raw, today, truncated_start=since is not None)
+        stored = H.merge_daily(stored, fresh)
+        H.write(hist, H.H100_FILE, stored)
+        status["h100_rental"] = "ok"
+    except Exception as exc:
+        status["h100_rental"] = f"error: {exc}"
+    if not stored.empty:
+        frames["h100_rental"] = stored[["date", "value"]].reset_index(drop=True)
+
+
+def _record_h100_weekly(
+    frames: dict[str, pd.DataFrame], status: dict[str, str], hist: Path
+) -> None:
+    """GetDeploying's weekly H100 prices by billing type, folded into the record.
+    The free file is a trailing 53 weeks, so the record is what keeps week 54."""
+    from .sources import getdeploying
+
+    specs = reg.by_source(Source.GETDEPLOYING)
+    stored = H.read(hist, H.H100_WEEKLY_FILE)
+    try:
+        fresh = getdeploying.weekly(getdeploying.fetch_h100(), {s.source_id for s in specs})
+        if fresh.empty:
+            raise RuntimeError("no H100 rows for the charted billing types")
+        stored = H.merge_daily(stored, fresh, keys=("date", "series"))
+        H.write(hist, H.H100_WEEKLY_FILE, stored)
+        for spec in specs:
+            got = (fresh.series == spec.source_id).any()
+            status[spec.key] = "ok" if got else "error: billing type absent from the file"
+    except Exception as exc:
+        for spec in specs:
+            status[spec.key] = f"error: {exc}"
+    if stored.empty:
+        return
+    for spec in specs:
+        sub = stored[stored.series == spec.source_id][["date", "value"]]
+        if not sub.empty:
+            frames[spec.key] = sub.reset_index(drop=True)
+
+
+def _record_tokens(
+    frames: dict[str, pd.DataFrame], status: dict[str, str], hist: Path, today: pd.Timestamp
+) -> dict | None:
+    """Snapshot OpenRouter's prices into the daily index and the change log, then
+    chart the recorded index. Returns the listing-date cohort block, which needs no
+    history and so only exists when today's fetch succeeded."""
+    from .sources import openrouter
+
+    specs = reg.by_source(Source.OPENROUTER)
+    index = H.read(hist, H.TOKEN_INDEX_FILE)
+    cohort = None
+    try:
+        table = openrouter.price_table(openrouter.fetch_models())
+        if table.empty:
+            raise RuntimeError("no priced models in the OpenRouter list")
+        row = pd.DataFrame([{"date": today, **openrouter.summarize(table)}])
+        index = H.merge_daily(index, row)
+        H.write(hist, H.TOKEN_INDEX_FILE, index)
+
+        log = H.read(hist, H.PRICE_LOG_FILE)
+        changes = H.price_changes(log, table, today)
+        if not changes.empty or log.empty:
+            H.write(hist, H.PRICE_LOG_FILE, H.append_log(log, changes))
+
+        cohort = token_cohort(table)
+        for spec in specs:
+            status[spec.key] = "ok"
+    except Exception as exc:
+        for spec in specs:
+            status[spec.key] = f"error: {exc}"
+    if not index.empty:
+        for spec in specs:
+            sub = index[["date", spec.source_id]].rename(columns={spec.source_id: "value"})
+            frames[spec.key] = sub.dropna(subset=["value"]).reset_index(drop=True)
+    return cohort
 
 
 def _write_cache(
